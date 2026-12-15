@@ -1,0 +1,11 @@
+langgraph>=1.0,<2.0
+langchain-core>=1.0
+langchain-anthropic>=1.0
+langchain-google-genai>=2.0 # opcional: LLM_PROVIDER=google (Gemini)
+langchain-openai>=1.0      # opcional: LLM_PROVIDER=openai
+langchain-tavily>=0.2      # opcional: búsqueda web si hay TAVILY_API_KEY
+pydantic>=2
+python-dotenv
+pandas                      # solo para el notebook
+ipykernel                   # solo para el notebook
+pytest
