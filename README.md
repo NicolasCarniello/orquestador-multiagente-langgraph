@@ -55,6 +55,17 @@ graph TD;
 - **Frente a una red (todos con todos)**, el hub centraliza las decisiones en un solo lugar. Eso hace el flujo trazable, testeable y fácil de cortar (todas las guardas viven en un nodo).
 - **El validador es un nodo aparte y no un paso dentro del prompt del supervisor.** Así el supervisor coordina y el validador evalúa: separar responsabilidades evita que el mismo LLM se "auto-apruebe".
 
+### ¿Por qué un agente y no una función?
+
+| Tarea | ¿Agente con LLM? | Motivo |
+|---|---|---|
+| Investigar | **Sí** (ReAct) | Hay que decidir qué buscar, reformular consultas y elegir qué datos copiar: no es una secuencia fija. |
+| Analizar | **Sí** (ReAct) | Elige qué cálculos hacen falta según la pregunta. Los cálculos en sí son **funciones** deterministas (tools). |
+| Supervisar | **Híbrido** | El LLM elige la ruta, pero las reglas críticas (límites, suficiencia, no sintetizar sin aprobación) son **código**, porque tienen que cumplirse siempre. |
+| Validar | **Híbrido** | Los chequeos estructurales (hay fuentes, se usaron herramientas, umbral de score) son **funciones**. Juzgar cobertura y coherencia necesita un LLM. |
+| Sintetizar | LLM sin herramientas | Solo redacta; no decide nada. Podría ser una plantilla, pero perdería claridad. |
+| Sentimiento, %, cálculos, búsqueda BM25 | **No: funciones** | Son deterministas y verificables. Un LLM acá solo agregaría errores. |
+
 ## Flujo de supervisión
 
 ```
@@ -81,19 +92,48 @@ El supervisor combina **decisión con LLM** y **guardas en código**:
 
 ## Estado compartido (`state.py`)
 
-`OrchestratorState` hereda de `MessagesState` y suma:
+`OrchestratorState` hereda de `MessagesState` y suma estos campos. **Acumula** significa que tiene un reducer (`operator.add` o merge), y **reemplaza** significa que el último valor pisa al anterior.
 
-| Campo | Quién lo escribe | Para qué |
-|---|---|---|
-| `question` | entrada | Pregunta original, siempre disponible |
-| `next_agent`, `current_task`, `supervisor_reasoning` | supervisor | Ruteo + **instrucción acotada** para el especialista |
-| `iteration_count`, `revision_count` | supervisor | Guardas anti-bucle (`revision_count` usa un reducer de merge) |
-| `research_findings`, `retrieved_documents`, `sources` | researcher | Datos literales, documentos recuperados `{id, source, score}` y fuentes `kb://…` |
-| `analysis` | analyst | Resultados calculados con herramientas |
-| `validation`, `evidence_status` | validator | `{approved, score, issues, target_agent, feedback}` y `suficiente / insuficiente / sin_evidencia` |
-| `final_answer`, `task_completed` | synthesizer | Salida |
-| `contributions` | **todos** (append-only, `operator.add`) | **Trazabilidad:** qué agente aportó qué, en qué paso y con qué herramientas |
-| `errors` | todos (append-only) | Errores capturados sin romper el grafo |
+| Campo | Tipo | Lo escribe | Acumula / reemplaza | Valor inicial | Validación |
+|---|---|---|---|---|---|
+| `messages` | `list[BaseMessage]` | todos (resúmenes de 1 línea) | acumula (`add_messages`) | `[HumanMessage(pregunta)]` | los especialistas **no** lo leen |
+| `question` | `str` | entrada | reemplaza (no cambia) | la pregunta | no vacía |
+| `next_agent` | `Literal[researcher, analyst, validator, synthesizer]` | supervisor | reemplaza | — | Pydantic `Literal` + guardas de suficiencia |
+| `current_task` | `str` | supervisor | reemplaza | `""` | incluye `REVISIÓN…` si viene de un rechazo |
+| `supervisor_reasoning` | `str` | supervisor | reemplaza | `""` | registra los overrides |
+| `iteration_count` | `int` | supervisor | reemplaza | `0` | `≤ MAX_ITERATIONS` o síntesis forzada |
+| `revision_count` | `dict[str, int]` | supervisor | acumula (merge) | `{researcher: 0, analyst: 0}` | `≤ MAX_REVISIONS` por agente |
+| `research_findings` | `str` | researcher | reemplaza | `""` | debe haber fuentes |
+| `retrieved_documents` | `list[{id, source, score}]` | researcher | reemplaza | `[]` | ids existentes en la base |
+| `sources` | `list[str]` | researcher | reemplaza | `[]` | vacío → `sin_evidencia` → abstención |
+| `analysis` | `str` | analyst | reemplaza | `""` | obsoleto si es anterior a la última investigación; sin herramientas → rechazo |
+| `validation` | `{approved, score, issues, target_agent, feedback}` | validator | reemplaza | `{}` | `score ≥ MIN_VALIDATION_SCORE` impuesto por código |
+| `evidence_status` | `Literal[pendiente, suficiente, insuficiente, sin_evidencia]` | validator | reemplaza | `"pendiente"` | — |
+| `final_answer` | `str` | synthesizer | reemplaza | `""` | solo datos del estado; advertencia si no hubo aprobación |
+| `task_completed` | `bool` | synthesizer | reemplaza | `False` | `True` solo al llegar a END |
+| `contributions` | `list[Contribution]` | todos | acumula (`operator.add`) | `[]` | append-only: trazabilidad completa |
+| `errors` | `list[str]` | todos | acumula (`operator.add`) | `[]` | 2 errores técnicos de un agente → se corta |
+
+No se guardan secretos en el estado: las keys viven solo en variables de entorno.
+
+**Ejemplo antes / después del nodo `researcher`** (salida real del modo mock, recortada):
+
+```python
+# ANTES (lo relevante): lo que dejó el supervisor
+{"question": "¿Cómo perciben los clientes el Malbec Reserva...?",
+ "current_task": "Buscá ventas 2024 y 2025, precios y reseñas de clientes de cada producto.",
+ "iteration_count": 1, "research_findings": "", "retrieved_documents": [], "sources": []}
+
+# UPDATE que devuelve el nodo: solo sus campos + los logs compartidos
+{"research_findings": "HALLAZGOS (datos literales de la base):\n\n[ventas-2024] score...",
+ "retrieved_documents": [{"id": "ventas-2024", "source": "kb://reportes/ventas-2024", "score": 5.639},
+                         {"id": "ventas-2025", "source": "kb://reportes/ventas-2025", "score": 5.053}, ...],
+ "sources": ["kb://mercado/mendoza-2025", "kb://reportes/ventas-2024", ...],
+ "contributions": [{"agent": "researcher", "step": 1,
+                    "task": "Buscá ventas 2024 y 2025, precios y reseñas...",
+                    "summary": "2867 caracteres, 7 fuentes",
+                    "tools_used": ["search_knowledge_base", "search_knowledge_base"]}]}
+```
 
 Cada nodo devuelve **solo sus propios campos**, así ningún agente pisa el trabajo de otro. Hay un test (`test_each_node_writes_only_its_own_fields`) que lo verifica en cada paso del grafo.
 
@@ -146,7 +186,7 @@ python main.py              # pregunta de demo con Claude
 python main.py "¿Qué quejas hay sobre los envíos y cuánto costaría el embalaje nuevo para 2025?"
 LLM_PROVIDER=google python main.py # con Gemini (free tier)
 LLM_PROVIDER=mock python main.py   # sin API key: modelo determinista offline
-pytest -q                          # 12 tests (usan el modo mock)
+pytest -q                          # 16 tests (usan el modo mock)
 jupyter notebook demo.ipynb
 ```
 
@@ -170,6 +210,29 @@ Salida de ejemplo (modo mock):
 ### Sobre el modo `mock`
 
 `LLM_PROVIDER=mock` reemplaza el LLM por un modelo determinista que imita las decisiones de cada rol (incluye `bind_tools` y `with_structured_output`). **Las herramientas, el grafo, el estado, las guardas y la validación son exactamente los mismos.** Sirve para testear el cableado sin gastar tokens; la demo "real" se corre con Claude. Con `MOCK_FORCE_REVISION=1`, el analista mock omite la facturación en la primera pasada para mostrar el ciclo de refinamiento.
+
+### Matriz de auditoría
+
+Resultados con `pytest -q` (16 tests, modo mock) y una corrida real con Gemini (`gemini-3.5-flash-lite`), salida de `python main.py` y `demo.ipynb`.
+
+| Requisito | Prueba | Resultado | Evidencia |
+|---|---|---|---|
+| Ruta normal investigador → analista → validador → síntesis | `test_delegation_order_and_refinement` + corrida Gemini | PASS | traza en `demo.ipynb` |
+| Refinamiento cuando el validador rechaza al analista | `test_delegation_order_and_refinement` + corrida Gemini | PASS | Gemini: rechazo en paso 3 y aprobación 10/10 en paso 7 |
+| Recuperación adicional (rechazo → investigador) | `test_validator_can_send_back_to_researcher` | PASS | el análisis viejo queda obsoleto y se rehace |
+| Analista sin herramientas → rechazo por regla | `_deterministic_checks` + corrida Gemini | PASS | Gemini paso 5: "RECHAZADO (2/10, vía reglas)" |
+| Sin ciclos infinitos (validador que siempre rechaza) | `test_no_infinite_loop_when_validator_always_rejects` | PASS | corta en `MAX_REVISIONS` |
+| Límite de iteraciones | `test_iteration_limit_forces_synthesis` | PASS | — |
+| Supervisor no puede cerrar sin investigación ni validación | `test_supervisor_cannot_finish_without_research` | PASS | override registrado |
+| Error de nodo (API caída / sin red) | `test_stops_early_on_repeated_technical_errors` | PASS | también se vio con un 403 y un 404 reales |
+| Abstención sin evidencia | `test_abstains_without_evidence` | PASS | — |
+| Cada nodo escribe solo sus campos | `test_each_node_writes_only_its_own_fields` | PASS | verificado en cada update del stream |
+| `retrieved_documents`, `sources`, `evidence_status` | `test_retrieved_documents_and_evidence_status` | PASS | — |
+| Tests unitarios por nodo | `test_validator_node_deterministic_rules`, `test_research_node_writes_documents_and_sources` | PASS | — |
+| Checkpointer: continuidad y aislamiento de threads | `test_checkpointer_continuity_and_thread_isolation` | PASS | `InMemorySaver` + `thread_id` |
+| Herramientas funcionales (búsqueda, sentimiento, calculadora segura) | `test_search_*`, `test_calculator_is_safe`, `test_percent_change_and_sentiment` | PASS | la calculadora rechaza `__import__` |
+| Búsqueda web con Tavily | — | BLOCKED | sin `TAVILY_API_KEY`; es opcional |
+| Checkpointer persistente (SQLite) | — | BLOCKED | se usa `InMemorySaver`; para persistir alcanza con `langgraph-checkpoint-sqlite` |
 
 ### Correspondencia con el material de clase
 

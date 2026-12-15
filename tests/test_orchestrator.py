@@ -149,3 +149,62 @@ def test_stops_early_on_repeated_technical_errors(monkeypatch):
     fails = [c for c in final["contributions"] if c["agent"] == "researcher"]
     assert len(fails) == config.MAX_REVISIONS
     assert "error técnico" in final["final_answer"]
+
+
+# ---------------- prompt 11: recuperación adicional ----------------
+def test_validator_can_send_back_to_researcher(monkeypatch):
+    original = llm.MockChatModel._structured
+    calls = {"n": 0}
+
+    def reject_research_once(self, schema, inp):
+        if schema.__name__ == "ValidationVerdict":
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return schema(approved=False, score=4, issues=["Faltan datos de logística"],
+                              target_agent="researcher", feedback="Buscá también costos logísticos y envíos.")
+        return original(self, schema, inp)
+
+    monkeypatch.setattr(llm.MockChatModel, "_structured", reject_research_once)
+    final = _run()
+    order = [c["agent"] for c in final["contributions"] if c["agent"] != "supervisor"]
+    assert order.count("researcher") == 2
+    assert final["revision_count"]["researcher"] == 1
+    # tras la nueva investigación el análisis viejo quedó obsoleto y se rehizo
+    assert order.index("analyst", order.index("researcher", 1)) > order.index("researcher", 1)
+    assert final["validation"]["approved"]
+
+
+# ---------------- prompt 12: checkpointer y threads ----------------
+def test_checkpointer_continuity_and_thread_isolation():
+    from langgraph.checkpoint.memory import InMemorySaver
+
+    g = build_graph(checkpointer=InMemorySaver())
+    cfg_a = {"configurable": {"thread_id": "A"}, "recursion_limit": 60}
+    cfg_b = {"configurable": {"thread_id": "B"}, "recursion_limit": 60}
+
+    g.invoke(initial_state(DEMO_QUESTION), cfg_a)
+    state_a = g.get_state(cfg_a).values
+    assert state_a["task_completed"]
+    # continuidad: el thread A guarda un checkpoint por paso y se puede releer
+    assert len(list(g.get_state_history(cfg_a))) > 5
+    assert g.get_state(cfg_a).values["final_answer"] == state_a["final_answer"]
+    # aislamiento: el thread B arranca vacío y no ve nada de A
+    assert g.get_state(cfg_b).values == {}
+    g.invoke(initial_state("¿Qué pasó con los costos de envío?"), cfg_b)
+    assert g.get_state(cfg_b).values["question"] != g.get_state(cfg_a).values["question"]
+    assert g.get_state(cfg_a).values["question"] == DEMO_QUESTION
+
+
+# ---------------- prompt 10: tests unitarios por nodo ----------------
+def test_validator_node_deterministic_rules():
+    from agents.validator import validator_node
+    out = validator_node(initial_state("x"))  # sin hallazgos
+    assert out["validation"]["target_agent"] == "researcher"
+    assert out["evidence_status"] == "sin_evidencia"
+
+
+def test_research_node_writes_documents_and_sources():
+    from agents.research_agent import research_node
+    out = research_node(initial_state(DEMO_QUESTION) | {"current_task": "reseñas malbec"})
+    assert out["sources"] and out["retrieved_documents"]
+    assert set(out) <= {"research_findings", "retrieved_documents", "sources", "contributions", "messages"}
